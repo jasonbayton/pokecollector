@@ -15,6 +15,7 @@ boundary and the sharing across grouped collection rows in place.
 
 import io
 import unittest
+from unittest.mock import patch
 
 try:
     from fastapi import FastAPI
@@ -176,27 +177,267 @@ class CollectionPhotoTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"/api/collection/{remaining.id}/photo").status_code, 200)
         self.assertEqual(self.client.get(f"/api/collection/{self.entry.id}/photo").status_code, 404)
 
-    def test_editing_into_an_existing_identity_returns_a_conflict(self):
-        """A database unique-index collision must never become an API 500."""
+    def test_editing_into_an_existing_identity_merges_the_two_rows(self):
+        """Still never a 500 from the unique index - but no longer a refusal.
+
+        Correcting a mis-filed row onto an identity that already exists means
+        the two hold the same cards. Refusing left the owner to delete one by
+        hand and remember to add its copies to the other.
+        """
         from models import CollectionItem
 
-        self.db.add(CollectionItem(
+        survivor = CollectionItem(
             card_id=self.entry.card_id,
             user_id=self.owner.id,
             quantity=1,
             condition="LP",
             variant="Normal",
             lang="ja",
-        ))
+        )
+        self.db.add(survivor)
         self.db.commit()
+        survivor_id = survivor.id
+        absorbed_id = self.entry.id
+        absorbed_quantity = self.entry.quantity
+
+        response = self.client.put(
+            f"/api/collection/{absorbed_id}",
+            json={"condition": "LP"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["id"], survivor_id)
+        self.assertIsNone(self.db.get(CollectionItem, absorbed_id))
+        self.db.expire_all()
+        self.assertEqual(
+            self.db.get(CollectionItem, survivor_id).quantity, 1 + absorbed_quantity
+        )
+
+    def test_a_merge_carries_the_new_quantity_rather_than_the_old_one(self):
+        # Changing quantity and identity in one edit must move what was asked
+        # for, not the value being replaced.
+        from models import CollectionItem
+
+        survivor = CollectionItem(
+            card_id=self.entry.card_id, user_id=self.owner.id, quantity=1,
+            condition="LP", variant="Normal", lang="ja",
+        )
+        self.db.add(survivor)
+        self.db.commit()
+        survivor_id = survivor.id
+
+        response = self.client.put(
+            f"/api/collection/{self.entry.id}",
+            json={"condition": "LP", "quantity": 4},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.db.expire_all()
+        self.assertEqual(self.db.get(CollectionItem, survivor_id).quantity, 5)
+
+    def test_a_source_deleted_before_the_lock_is_not_merged_anyway(self):
+        """Reading before locking makes every pre-lock fact provisional.
+
+        remove_from_collection takes no owner advisory lock, so it can delete
+        and archive this row in the gap. Falling back to the stale object added
+        its copies to the survivor and returned 200, leaving them both active
+        here and restorable from the recycle bin.
+        """
+        from models import CollectionItem
+        from api import collection as collection_module
+
+        survivor = CollectionItem(
+            card_id=self.entry.card_id, user_id=self.owner.id, quantity=1,
+            condition="LP", variant="Normal", lang="ja",
+        )
+        self.db.add(survivor)
+        self.db.commit()
+        survivor_id, doomed_id = survivor.id, self.entry.id
+
+        real_lock = collection_module._lock_collection_rows
+
+        def delete_it_first(db, user_id, item_ids):
+            db.query(CollectionItem).filter(CollectionItem.id == doomed_id).delete()
+            db.flush()
+            return real_lock(db, user_id, item_ids)
+
+        with patch.object(collection_module, "_lock_collection_rows", delete_it_first):
+            response = self.client.put(
+                f"/api/collection/{doomed_id}", json={"condition": "LP"},
+            )
+
+        self.assertEqual(response.status_code, 404, response.text)
+        self.db.expire_all()
+        self.assertEqual(
+            self.db.get(CollectionItem, survivor_id).quantity, 1,
+            "copies from a row that no longer existed were added to the survivor",
+        )
+
+    def test_a_product_link_committed_before_the_lock_stops_the_merge(self):
+        # The guards read tables this row does not lock. A product writer takes
+        # no owner advisory lock, so it can link the row in the gap - and
+        # ProductCard holds its reference without a foreign key, so nothing at
+        # the database level would stop the merge deleting it.
+        import datetime
+        from models import CollectionItem, ProductCard, ProductPurchase
+        from api import collection as collection_module
+
+        survivor = CollectionItem(
+            card_id=self.entry.card_id, user_id=self.owner.id, quantity=1,
+            condition="LP", variant="Normal", lang="ja",
+        )
+        product = ProductPurchase(
+            user_id=self.owner.id, product_name="Box", purchase_price=10.0,
+            purchase_date=datetime.date(2026, 1, 1), lifecycle_status="opened",
+        )
+        self.db.add_all([survivor, product])
+        self.db.commit()
+        survivor_id, source_id = survivor.id, self.entry.id
+
+        real_lock = collection_module._lock_collection_rows
+
+        def link_it_first(db, user_id, item_ids):
+            db.add(ProductCard(
+                user_id=self.owner.id, product_id=product.id, card_id=self.entry.card_id,
+                collection_item_id=source_id, initial_quantity=1, active_quantity=1,
+                sold_quantity=0,
+            ))
+            db.flush()
+            return real_lock(db, user_id, item_ids)
+
+        with patch.object(collection_module, "_lock_collection_rows", link_it_first):
+            response = self.client.put(
+                f"/api/collection/{source_id}", json={"condition": "LP"},
+            )
+
+        self.assertEqual(response.status_code, 409, response.text)
+        self.db.expire_all()
+        self.assertIsNotNone(
+            self.db.get(CollectionItem, source_id),
+            "a row an active product card points at was deleted",
+        )
+        self.assertEqual(self.db.get(CollectionItem, survivor_id).quantity, 1)
+
+    def test_a_merge_folds_two_entries_in_the_same_binder(self):
+        # Blind reassignment violates uq_binder_collection_item when the binder
+        # already holds the survivor. merge_binder_cards folds the entries and
+        # reparents the physical slots.
+        from models import Binder, BinderCard, CollectionItem
+
+        survivor = CollectionItem(
+            card_id=self.entry.card_id, user_id=self.owner.id, quantity=1,
+            condition="LP", variant="Normal", lang="ja",
+        )
+        binder = Binder(name="Both", user_id=self.owner.id, binder_type="collection")
+        self.db.add_all([survivor, binder])
+        self.db.commit()
+        self.db.add_all([
+            BinderCard(binder_id=binder.id, card_id=survivor.card_id,
+                       collection_item_id=survivor.id, required_quantity=1),
+            BinderCard(binder_id=binder.id, card_id=self.entry.card_id,
+                       collection_item_id=self.entry.id, required_quantity=1),
+        ])
+        self.db.commit()
+        survivor_id = survivor.id
+
+        response = self.client.put(
+            f"/api/collection/{self.entry.id}", json={"condition": "LP"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.db.expire_all()
+        entries = self.db.query(BinderCard).filter(
+            BinderCard.binder_id == binder.id
+        ).all()
+        self.assertEqual(len(entries), 1, "the two entries were not folded together")
+        self.assertEqual(entries[0].collection_item_id, survivor_id)
+        self.assertEqual(entries[0].required_quantity, 2)
+
+    def test_a_language_merge_moves_the_binder_onto_the_surviving_printing(self):
+        # The entry must not keep pointing at the old catalogue card: the
+        # binder would render that artwork, name and valuation while taking
+        # its language from the survivor.
+        from models import Binder, BinderCard, Card, CollectionItem
+
+        from services import pokemon_api
+
+        tcg_id, _ = pokemon_api.strip_lang_suffix(self.entry.card_id)
+        german = Card(id=f"{tcg_id}_de", tcg_card_id=tcg_id, name="Glurak",
+                      lang="de", is_custom=False)
+        self.db.add(german)
+        survivor = CollectionItem(
+            card_id=german.id, user_id=self.owner.id, quantity=1,
+            condition=self.entry.condition, variant=self.entry.variant, lang="de",
+        )
+        binder = Binder(name="Lang", user_id=self.owner.id, binder_type="collection")
+        self.db.add_all([survivor, binder])
+        self.db.commit()
+        slot = BinderCard(binder_id=binder.id, card_id=self.entry.card_id,
+                          collection_item_id=self.entry.id, required_quantity=1)
+        self.db.add(slot)
+        self.db.commit()
+        slot_id = slot.id
+
+        response = self.client.put(
+            f"/api/collection/{self.entry.id}", json={"lang": "de"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.db.expire_all()
+        moved = self.db.get(BinderCard, slot_id)
+        self.assertEqual(moved.card_id, german.id, "the binder kept the old printing")
+
+    def test_an_explicit_null_quantity_is_refused_rather_than_read_as_zero(self):
+        # Treated as zero, a merge moved nothing and deleted the source anyway:
+        # two single copies silently became one.
+        from models import CollectionItem
+
+        survivor = CollectionItem(
+            card_id=self.entry.card_id, user_id=self.owner.id, quantity=1,
+            condition="LP", variant="Normal", lang="ja",
+        )
+        self.db.add(survivor)
+        self.db.commit()
+        survivor_id = survivor.id
+
+        response = self.client.put(
+            f"/api/collection/{self.entry.id}",
+            json={"condition": "LP", "quantity": None},
+        )
+
+        self.assertEqual(response.status_code, 422, response.text)
+        self.db.expire_all()
+        self.assertIsNotNone(self.db.get(CollectionItem, self.entry.id))
+        self.assertEqual(self.db.get(CollectionItem, survivor_id).quantity, 1)
+
+    def test_a_merge_moves_binder_slots_rather_than_orphaning_them(self):
+        # collection_item_id is a real foreign key, so a slot left pointing at
+        # the absorbed row would break the delete.
+        from models import Binder, BinderCard, CollectionItem
+
+        survivor = CollectionItem(
+            card_id=self.entry.card_id, user_id=self.owner.id, quantity=1,
+            condition="LP", variant="Normal", lang="ja",
+        )
+        binder = Binder(name="Slots", user_id=self.owner.id, binder_type="collection")
+        self.db.add_all([survivor, binder])
+        self.db.commit()
+        slot = BinderCard(
+            binder_id=binder.id, card_id=self.entry.card_id,
+            collection_item_id=self.entry.id, required_quantity=1,
+        )
+        self.db.add(slot)
+        self.db.commit()
+        survivor_id, slot_id = survivor.id, slot.id
 
         response = self.client.put(
             f"/api/collection/{self.entry.id}",
             json={"condition": "LP"},
         )
 
-        self.assertEqual(response.status_code, 409)
-        self.assertIn("identical collection row", response.json()["detail"])
+        self.assertEqual(response.status_code, 200, response.text)
+        self.db.expire_all()
+        self.assertEqual(self.db.get(BinderCard, slot_id).collection_item_id, survivor_id)
 
     def test_the_stored_photo_carries_no_exif(self):
         """The reason normalisation exists: a phone photo carries GPS, a camera
