@@ -20,6 +20,7 @@ from services.deleted_collection import (
     serialize_entries,
 )
 from services.card_visibility import visible_any_card_filter, visible_card_filter
+from services.binder_slots import merge_binder_cards
 from services.binder_allocations import collection_item_allocated_quantity
 from services.digital_sets import digital_sets_enabled
 from services.standard_legality import is_standard_legal_card, is_standard_regulation_mark
@@ -923,6 +924,21 @@ async def import_collection_csv(
     db.commit()
     return BulkCollectionAddResponse(added=added, updated=updated, failed=failed, errors=errors)
 
+def _lock_collection_rows(db: Session, user_id: int, item_ids: list[int]) -> dict:
+    """Lock the given collection rows in ascending id order.
+
+    Ascending id is the order product linking and binder switching already
+    use. Those paths do not take the owner advisory lock, so agreeing on row
+    order is the only thing that keeps a two-row merge from deadlocking
+    against them.
+    """
+    rows = db.query(CollectionItem).filter(
+        CollectionItem.user_id == user_id,
+        CollectionItem.id.in_(sorted(set(item_ids))),
+    ).order_by(CollectionItem.id.asc()).with_for_update(of=CollectionItem).all()
+    return {row.id: row for row in rows}
+
+
 @router.put("/{item_id}", response_model=CollectionItemResponse)
 def update_collection_item(
     item_id: int,
@@ -934,16 +950,28 @@ def update_collection_item(
     # Must precede the row lock: merge paths take the owner advisory lock
     # before row locks, and reversing those two locks can deadlock an edit.
     lock_collection_identities(db, [{"user_id": current_user.id}])
+    # Read first, lock second. A merge has to lock two rows, and product
+    # linking and binder switching lock collection rows by ASCENDING id
+    # without taking the advisory lock above - so locking this row before
+    # knowing which other row a merge needs can invert their order and
+    # deadlock. _lock_collection_rows below takes whatever set is needed in
+    # ascending id order, matching those writers.
     item = db.query(CollectionItem).filter(
         CollectionItem.id == item_id,
         CollectionItem.user_id == current_user.id,
-    ).with_for_update(of=CollectionItem).first()
+    ).first()
     if not item:
         raise HTTPException(status_code=404, detail="Collection item not found")
 
     # Use exclude_unset so only fields explicitly sent in the request are updated.
     # Null/blank variants are normalized to Normal; purchase_price may still be cleared with null.
     update_data = update.model_dump(exclude_unset=True)
+    # An explicit null quantity is not a quantity. Treated as one it became
+    # zero: a merge then moved nothing and deleted the source anyway, so two
+    # single copies became one. The allocation guards below skip null too, so
+    # it cannot be allowed through as "unchanged" either.
+    if "quantity" in update_data and update_data["quantity"] is None:
+        raise HTTPException(status_code=422, detail="quantity cannot be null")
     if "variant" in update_data:
         update_data["variant"] = _normalize_collection_variant(update_data.get("variant"))
     active_linked_quantity = _active_product_link_quantity(db, current_user, item.id)
@@ -1024,10 +1052,9 @@ def update_collection_item(
                 status_code=409,
                 detail="This exact collection row is linked to a product. Unlink or sell the product-linked copies before merging it into another row.",
             )
-        survivor = db.query(CollectionItem).filter(
-            CollectionItem.id == duplicate_id.id,
-            CollectionItem.user_id == current_user.id,
-        ).with_for_update(of=CollectionItem).first()
+        locked = _lock_collection_rows(db, current_user.id, [item.id, duplicate_id.id])
+        item = locked.get(item.id, item)
+        survivor = locked.get(duplicate_id.id)
         if survivor is None:
             raise HTTPException(
                 status_code=409,
@@ -1036,17 +1063,51 @@ def update_collection_item(
 
         moving = update_data.get("quantity", item.quantity) or 0
         survivor.quantity = (survivor.quantity or 0) + moving
-        # collection_item_id is a real foreign key, so binder slots pointing at
-        # the absorbed row have to move with it rather than be orphaned. The
-        # binder holds that physical card either way; only which row records it
-        # has changed.
-        db.query(BinderCard).filter(
+
+        # collection_item_id is a real foreign key, so binder entries pointing
+        # at the absorbed row have to move rather than be orphaned. Two cases,
+        # and blind reassignment got both wrong.
+        #
+        # Where the same binder already holds the survivor, reassigning
+        # violates uq_binder_collection_item. merge_binder_cards folds the two
+        # entries and reparents the physical slots; its own docstring warns
+        # that separate copies of this logic are how one ends up not
+        # reparenting, and a fourth copy here did exactly that.
+        #
+        # The card_id must move as well. A language merge changes which
+        # printing the row is, and an entry left on the old catalogue card
+        # renders its artwork, name and valuation while taking its language
+        # from the survivor.
+        survivor_entries = {
+            entry.binder_id: entry
+            for entry in db.query(BinderCard).filter(
+                BinderCard.collection_item_id == survivor.id,
+            ).all()
+        }
+        for entry in db.query(BinderCard).filter(
             BinderCard.collection_item_id == item.id,
-        ).update({BinderCard.collection_item_id: survivor.id}, synchronize_session=False)
+        ).all():
+            target_entry = survivor_entries.get(entry.binder_id)
+            if target_entry is None:
+                entry.collection_item_id = survivor.id
+                entry.card_id = survivor.card_id
+                continue
+            merge_binder_cards(
+                db,
+                entry,
+                target_entry,
+                (target_entry.required_quantity or 0) + (entry.required_quantity or 0),
+            )
+            target_entry.card_id = survivor.card_id
+        db.flush()
         db.delete(item)
         db.commit()
         db.refresh(survivor)
         return _annotate_collection_item(db, current_user, survivor)
+
+    # No merge: this is the ordinary single-row edit, so take its lock now.
+    # Deferring it above was only to learn whether a second row was involved.
+    item = _lock_collection_rows(db, current_user.id, [item.id]).get(item.id, item)
 
     if "card_id" in update_data and update_data["card_id"] != item.card_id:
         db.query(BinderCard).filter(BinderCard.collection_item_id == item.id).update(

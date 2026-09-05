@@ -234,6 +234,98 @@ class CollectionPhotoTests(unittest.TestCase):
         self.db.expire_all()
         self.assertEqual(self.db.get(CollectionItem, survivor_id).quantity, 5)
 
+    def test_a_merge_folds_two_entries_in_the_same_binder(self):
+        # Blind reassignment violates uq_binder_collection_item when the binder
+        # already holds the survivor. merge_binder_cards folds the entries and
+        # reparents the physical slots.
+        from models import Binder, BinderCard, CollectionItem
+
+        survivor = CollectionItem(
+            card_id=self.entry.card_id, user_id=self.owner.id, quantity=1,
+            condition="LP", variant="Normal", lang="ja",
+        )
+        binder = Binder(name="Both", user_id=self.owner.id, binder_type="collection")
+        self.db.add_all([survivor, binder])
+        self.db.commit()
+        self.db.add_all([
+            BinderCard(binder_id=binder.id, card_id=survivor.card_id,
+                       collection_item_id=survivor.id, required_quantity=1),
+            BinderCard(binder_id=binder.id, card_id=self.entry.card_id,
+                       collection_item_id=self.entry.id, required_quantity=1),
+        ])
+        self.db.commit()
+        survivor_id = survivor.id
+
+        response = self.client.put(
+            f"/api/collection/{self.entry.id}", json={"condition": "LP"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.db.expire_all()
+        entries = self.db.query(BinderCard).filter(
+            BinderCard.binder_id == binder.id
+        ).all()
+        self.assertEqual(len(entries), 1, "the two entries were not folded together")
+        self.assertEqual(entries[0].collection_item_id, survivor_id)
+        self.assertEqual(entries[0].required_quantity, 2)
+
+    def test_a_language_merge_moves_the_binder_onto_the_surviving_printing(self):
+        # The entry must not keep pointing at the old catalogue card: the
+        # binder would render that artwork, name and valuation while taking
+        # its language from the survivor.
+        from models import Binder, BinderCard, Card, CollectionItem
+
+        from services import pokemon_api
+
+        tcg_id, _ = pokemon_api.strip_lang_suffix(self.entry.card_id)
+        german = Card(id=f"{tcg_id}_de", tcg_card_id=tcg_id, name="Glurak",
+                      lang="de", is_custom=False)
+        self.db.add(german)
+        survivor = CollectionItem(
+            card_id=german.id, user_id=self.owner.id, quantity=1,
+            condition=self.entry.condition, variant=self.entry.variant, lang="de",
+        )
+        binder = Binder(name="Lang", user_id=self.owner.id, binder_type="collection")
+        self.db.add_all([survivor, binder])
+        self.db.commit()
+        slot = BinderCard(binder_id=binder.id, card_id=self.entry.card_id,
+                          collection_item_id=self.entry.id, required_quantity=1)
+        self.db.add(slot)
+        self.db.commit()
+        slot_id = slot.id
+
+        response = self.client.put(
+            f"/api/collection/{self.entry.id}", json={"lang": "de"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.db.expire_all()
+        moved = self.db.get(BinderCard, slot_id)
+        self.assertEqual(moved.card_id, german.id, "the binder kept the old printing")
+
+    def test_an_explicit_null_quantity_is_refused_rather_than_read_as_zero(self):
+        # Treated as zero, a merge moved nothing and deleted the source anyway:
+        # two single copies silently became one.
+        from models import CollectionItem
+
+        survivor = CollectionItem(
+            card_id=self.entry.card_id, user_id=self.owner.id, quantity=1,
+            condition="LP", variant="Normal", lang="ja",
+        )
+        self.db.add(survivor)
+        self.db.commit()
+        survivor_id = survivor.id
+
+        response = self.client.put(
+            f"/api/collection/{self.entry.id}",
+            json={"condition": "LP", "quantity": None},
+        )
+
+        self.assertEqual(response.status_code, 422, response.text)
+        self.db.expire_all()
+        self.assertIsNotNone(self.db.get(CollectionItem, self.entry.id))
+        self.assertEqual(self.db.get(CollectionItem, survivor_id).quantity, 1)
+
     def test_a_merge_moves_binder_slots_rather_than_orphaning_them(self):
         # collection_item_id is a real foreign key, so a slot left pointing at
         # the absorbed row would break the delete.
