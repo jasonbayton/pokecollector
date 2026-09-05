@@ -1009,11 +1009,44 @@ def update_collection_item(
         if target["purchase_price"] is None
         else CollectionItem.purchase_price == target["purchase_price"]
     )
-    if duplicate_query.first():
-        raise HTTPException(
-            status_code=409,
-            detail="An identical collection row already exists. Merge or remove one row before changing this identity.",
-        )
+    duplicate_id = duplicate_query.first()
+    if duplicate_id:
+        # Changing a row onto an identity that already exists is a correction,
+        # not a collision: someone filing a reverse holo as Normal means these
+        # are the same cards. Refusing left them to delete one row by hand and
+        # remember to add its copies to the other, so fold the two together.
+        #
+        # Deliberately NOT archived to the recycle bin. Nothing is lost here -
+        # the copies move to the surviving row - and an entry offering to
+        # restore them would hand back copies that already exist.
+        if active_linked_quantity > 0:
+            raise HTTPException(
+                status_code=409,
+                detail="This exact collection row is linked to a product. Unlink or sell the product-linked copies before merging it into another row.",
+            )
+        survivor = db.query(CollectionItem).filter(
+            CollectionItem.id == duplicate_id.id,
+            CollectionItem.user_id == current_user.id,
+        ).with_for_update(of=CollectionItem).first()
+        if survivor is None:
+            raise HTTPException(
+                status_code=409,
+                detail="An identical collection row already exists. Merge or remove one row before changing this identity.",
+            )
+
+        moving = update_data.get("quantity", item.quantity) or 0
+        survivor.quantity = (survivor.quantity or 0) + moving
+        # collection_item_id is a real foreign key, so binder slots pointing at
+        # the absorbed row have to move with it rather than be orphaned. The
+        # binder holds that physical card either way; only which row records it
+        # has changed.
+        db.query(BinderCard).filter(
+            BinderCard.collection_item_id == item.id,
+        ).update({BinderCard.collection_item_id: survivor.id}, synchronize_session=False)
+        db.delete(item)
+        db.commit()
+        db.refresh(survivor)
+        return _annotate_collection_item(db, current_user, survivor)
 
     if "card_id" in update_data and update_data["card_id"] != item.card_id:
         db.query(BinderCard).filter(BinderCard.collection_item_id == item.id).update(

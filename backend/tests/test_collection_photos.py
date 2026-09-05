@@ -176,27 +176,92 @@ class CollectionPhotoTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"/api/collection/{remaining.id}/photo").status_code, 200)
         self.assertEqual(self.client.get(f"/api/collection/{self.entry.id}/photo").status_code, 404)
 
-    def test_editing_into_an_existing_identity_returns_a_conflict(self):
-        """A database unique-index collision must never become an API 500."""
+    def test_editing_into_an_existing_identity_merges_the_two_rows(self):
+        """Still never a 500 from the unique index - but no longer a refusal.
+
+        Correcting a mis-filed row onto an identity that already exists means
+        the two hold the same cards. Refusing left the owner to delete one by
+        hand and remember to add its copies to the other.
+        """
         from models import CollectionItem
 
-        self.db.add(CollectionItem(
+        survivor = CollectionItem(
             card_id=self.entry.card_id,
             user_id=self.owner.id,
             quantity=1,
             condition="LP",
             variant="Normal",
             lang="ja",
-        ))
+        )
+        self.db.add(survivor)
         self.db.commit()
+        survivor_id = survivor.id
+        absorbed_id = self.entry.id
+        absorbed_quantity = self.entry.quantity
+
+        response = self.client.put(
+            f"/api/collection/{absorbed_id}",
+            json={"condition": "LP"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["id"], survivor_id)
+        self.assertIsNone(self.db.get(CollectionItem, absorbed_id))
+        self.db.expire_all()
+        self.assertEqual(
+            self.db.get(CollectionItem, survivor_id).quantity, 1 + absorbed_quantity
+        )
+
+    def test_a_merge_carries_the_new_quantity_rather_than_the_old_one(self):
+        # Changing quantity and identity in one edit must move what was asked
+        # for, not the value being replaced.
+        from models import CollectionItem
+
+        survivor = CollectionItem(
+            card_id=self.entry.card_id, user_id=self.owner.id, quantity=1,
+            condition="LP", variant="Normal", lang="ja",
+        )
+        self.db.add(survivor)
+        self.db.commit()
+        survivor_id = survivor.id
+
+        response = self.client.put(
+            f"/api/collection/{self.entry.id}",
+            json={"condition": "LP", "quantity": 4},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.db.expire_all()
+        self.assertEqual(self.db.get(CollectionItem, survivor_id).quantity, 5)
+
+    def test_a_merge_moves_binder_slots_rather_than_orphaning_them(self):
+        # collection_item_id is a real foreign key, so a slot left pointing at
+        # the absorbed row would break the delete.
+        from models import Binder, BinderCard, CollectionItem
+
+        survivor = CollectionItem(
+            card_id=self.entry.card_id, user_id=self.owner.id, quantity=1,
+            condition="LP", variant="Normal", lang="ja",
+        )
+        binder = Binder(name="Slots", user_id=self.owner.id, binder_type="collection")
+        self.db.add_all([survivor, binder])
+        self.db.commit()
+        slot = BinderCard(
+            binder_id=binder.id, card_id=self.entry.card_id,
+            collection_item_id=self.entry.id, required_quantity=1,
+        )
+        self.db.add(slot)
+        self.db.commit()
+        survivor_id, slot_id = survivor.id, slot.id
 
         response = self.client.put(
             f"/api/collection/{self.entry.id}",
             json={"condition": "LP"},
         )
 
-        self.assertEqual(response.status_code, 409)
-        self.assertIn("identical collection row", response.json()["detail"])
+        self.assertEqual(response.status_code, 200, response.text)
+        self.db.expire_all()
+        self.assertEqual(self.db.get(BinderCard, slot_id).collection_item_id, survivor_id)
 
     def test_the_stored_photo_carries_no_exif(self):
         """The reason normalisation exists: a phone photo carries GPS, a camera

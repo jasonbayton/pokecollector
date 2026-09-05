@@ -343,7 +343,11 @@ function CollectionEditModal({ item, onClose }) {
       invalidateTcgdexFilterLanguages(queryClient)
       onClose()
     },
-    onError: () => toast.error(t('collection.updateFailed')),
+    // The API explains WHY an edit was refused - copies assigned to binders,
+    // a product-linked row, an identity that cannot be merged. Showing a
+    // generic failure threw that away and left a dead end where there was an
+    // instruction.
+    onError: (err) => toast.error(getApiErrorMessage(err, t('collection.updateFailed'))),
   })
 
   const deleteMutation = useMutation({
@@ -354,7 +358,7 @@ function CollectionEditModal({ item, onClose }) {
       invalidateTcgdexFilterLanguages(queryClient)
       onClose()
     },
-    onError: () => toast.error(t('collection.removeFailed')),
+    onError: (err) => toast.error(getApiErrorMessage(err, t('collection.removeFailed'))),
   })
 
   const cloneMutation = useMutation({
