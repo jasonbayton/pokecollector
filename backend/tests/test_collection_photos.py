@@ -15,6 +15,7 @@ boundary and the sharing across grouped collection rows in place.
 
 import io
 import unittest
+from unittest.mock import patch
 
 try:
     from fastapi import FastAPI
@@ -233,6 +234,89 @@ class CollectionPhotoTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.db.expire_all()
         self.assertEqual(self.db.get(CollectionItem, survivor_id).quantity, 5)
+
+    def test_a_source_deleted_before_the_lock_is_not_merged_anyway(self):
+        """Reading before locking makes every pre-lock fact provisional.
+
+        remove_from_collection takes no owner advisory lock, so it can delete
+        and archive this row in the gap. Falling back to the stale object added
+        its copies to the survivor and returned 200, leaving them both active
+        here and restorable from the recycle bin.
+        """
+        from models import CollectionItem
+        from api import collection as collection_module
+
+        survivor = CollectionItem(
+            card_id=self.entry.card_id, user_id=self.owner.id, quantity=1,
+            condition="LP", variant="Normal", lang="ja",
+        )
+        self.db.add(survivor)
+        self.db.commit()
+        survivor_id, doomed_id = survivor.id, self.entry.id
+
+        real_lock = collection_module._lock_collection_rows
+
+        def delete_it_first(db, user_id, item_ids):
+            db.query(CollectionItem).filter(CollectionItem.id == doomed_id).delete()
+            db.flush()
+            return real_lock(db, user_id, item_ids)
+
+        with patch.object(collection_module, "_lock_collection_rows", delete_it_first):
+            response = self.client.put(
+                f"/api/collection/{doomed_id}", json={"condition": "LP"},
+            )
+
+        self.assertEqual(response.status_code, 404, response.text)
+        self.db.expire_all()
+        self.assertEqual(
+            self.db.get(CollectionItem, survivor_id).quantity, 1,
+            "copies from a row that no longer existed were added to the survivor",
+        )
+
+    def test_a_product_link_committed_before_the_lock_stops_the_merge(self):
+        # The guards read tables this row does not lock. A product writer takes
+        # no owner advisory lock, so it can link the row in the gap - and
+        # ProductCard holds its reference without a foreign key, so nothing at
+        # the database level would stop the merge deleting it.
+        import datetime
+        from models import CollectionItem, ProductCard, ProductPurchase
+        from api import collection as collection_module
+
+        survivor = CollectionItem(
+            card_id=self.entry.card_id, user_id=self.owner.id, quantity=1,
+            condition="LP", variant="Normal", lang="ja",
+        )
+        product = ProductPurchase(
+            user_id=self.owner.id, product_name="Box", purchase_price=10.0,
+            purchase_date=datetime.date(2026, 1, 1), lifecycle_status="opened",
+        )
+        self.db.add_all([survivor, product])
+        self.db.commit()
+        survivor_id, source_id = survivor.id, self.entry.id
+
+        real_lock = collection_module._lock_collection_rows
+
+        def link_it_first(db, user_id, item_ids):
+            db.add(ProductCard(
+                user_id=self.owner.id, product_id=product.id, card_id=self.entry.card_id,
+                collection_item_id=source_id, initial_quantity=1, active_quantity=1,
+                sold_quantity=0,
+            ))
+            db.flush()
+            return real_lock(db, user_id, item_ids)
+
+        with patch.object(collection_module, "_lock_collection_rows", link_it_first):
+            response = self.client.put(
+                f"/api/collection/{source_id}", json={"condition": "LP"},
+            )
+
+        self.assertEqual(response.status_code, 409, response.text)
+        self.db.expire_all()
+        self.assertIsNotNone(
+            self.db.get(CollectionItem, source_id),
+            "a row an active product card points at was deleted",
+        )
+        self.assertEqual(self.db.get(CollectionItem, survivor_id).quantity, 1)
 
     def test_a_merge_folds_two_entries_in_the_same_binder(self):
         # Blind reassignment violates uq_binder_collection_item when the binder

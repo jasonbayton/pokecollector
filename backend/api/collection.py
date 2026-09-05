@@ -924,6 +924,38 @@ async def import_collection_csv(
     db.commit()
     return BulkCollectionAddResponse(added=added, updated=updated, failed=failed, errors=errors)
 
+def _enforce_collection_row_guards(
+    db: Session, current_user: User, item: CollectionItem, update_data: dict,
+    protected_changes: dict,
+) -> None:
+    """Re-check what other writers could have changed, holding the row lock.
+
+    These totals come from tables this row does not lock: product links and
+    binder entries. Read before locking they are only a hint, because product
+    linking and binder switching take no owner advisory lock and can commit in
+    the gap. Checked here, under the row lock, they are a decision.
+    """
+    active_linked_quantity = _active_product_link_quantity(db, current_user, item.id)
+    allocated_quantity = collection_item_allocated_quantity(db, current_user.id, item.id)
+    requested_quantity = update_data.get("quantity")
+    if requested_quantity is not None:
+        if requested_quantity < active_linked_quantity:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Collection quantity cannot be lower than {active_linked_quantity} active product-linked copie(s). Sell or unlink those product cards first.",
+            )
+        if requested_quantity < allocated_quantity:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Collection quantity cannot be lower than {allocated_quantity} copie(s) assigned to binders. Reduce the binder quantities first.",
+            )
+    if active_linked_quantity > 0 and protected_changes:
+        raise HTTPException(
+            status_code=409,
+            detail="This exact collection row is linked to a product. Unlink or sell the product-linked copies before changing variant, condition, language, or purchase price.",
+        )
+
+
 def _lock_collection_rows(db: Session, user_id: int, item_ids: list[int]) -> dict:
     """Lock the given collection rows in ascending id order.
 
@@ -974,30 +1006,11 @@ def update_collection_item(
         raise HTTPException(status_code=422, detail="quantity cannot be null")
     if "variant" in update_data:
         update_data["variant"] = _normalize_collection_variant(update_data.get("variant"))
-    active_linked_quantity = _active_product_link_quantity(db, current_user, item.id)
-    allocated_quantity = collection_item_allocated_quantity(db, current_user.id, item.id)
-    if "quantity" in update_data and update_data["quantity"] is not None:
-        if update_data["quantity"] < active_linked_quantity:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Collection quantity cannot be lower than {active_linked_quantity} active product-linked copie(s). Sell or unlink those product cards first.",
-            )
-        if update_data["quantity"] < allocated_quantity:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Collection quantity cannot be lower than {allocated_quantity} copie(s) assigned to binders. Reduce the binder quantities first.",
-            )
-
     protected_changes = {
         field: update_data[field]
         for field in ("condition", "variant", "lang", "purchase_price")
         if field in update_data and update_data[field] != getattr(item, field)
     }
-    if active_linked_quantity > 0 and protected_changes:
-        raise HTTPException(
-            status_code=409,
-            detail="This exact collection row is linked to a product. Unlink or sell the product-linked copies before changing variant, condition, language, or purchase price.",
-        )
 
     old_card_id = item.card_id
 
@@ -1047,13 +1060,21 @@ def update_collection_item(
         # Deliberately NOT archived to the recycle bin. Nothing is lost here -
         # the copies move to the surviving row - and an entry offering to
         # restore them would hand back copies that already exist.
-        if active_linked_quantity > 0:
-            raise HTTPException(
-                status_code=409,
-                detail="This exact collection row is linked to a product. Unlink or sell the product-linked copies before merging it into another row.",
-            )
         locked = _lock_collection_rows(db, current_user.id, [item.id, duplicate_id.id])
-        item = locked.get(item.id, item)
+        # The row must still be there. remove_from_collection takes no owner
+        # advisory lock, so it can delete AND ARCHIVE this row in the gap
+        # between reading it and locking it. Falling back to the stale object
+        # added its copies to the survivor and returned 200, leaving those
+        # copies both active here and restorable from the recycle bin.
+        item = locked.get(item.id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Collection item not found")
+        _enforce_collection_row_guards(db, current_user, item, update_data, protected_changes)
+        # No separate product-link check here: a merge only happens because the
+        # identity changed, so protected_changes is never empty and the guard
+        # above has already refused a product-linked row under the lock. A
+        # second copy of that rule would be one more thing to keep in step,
+        # and a mutation proved it could never fire.
         survivor = locked.get(duplicate_id.id)
         if survivor is None:
             raise HTTPException(
@@ -1106,8 +1127,13 @@ def update_collection_item(
         return _annotate_collection_item(db, current_user, survivor)
 
     # No merge: this is the ordinary single-row edit, so take its lock now.
-    # Deferring it above was only to learn whether a second row was involved.
-    item = _lock_collection_rows(db, current_user.id, [item.id]).get(item.id, item)
+    # Deferring it above was only to learn whether a second row was involved,
+    # so the same two rules apply - the row must still exist, and the guards
+    # have to be re-checked now that nothing else can change them.
+    item = _lock_collection_rows(db, current_user.id, [item.id]).get(item.id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Collection item not found")
+    _enforce_collection_row_guards(db, current_user, item, update_data, protected_changes)
 
     if "card_id" in update_data and update_data["card_id"] != item.card_id:
         db.query(BinderCard).filter(BinderCard.collection_item_id == item.id).update(
