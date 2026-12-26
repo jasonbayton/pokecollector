@@ -14,7 +14,11 @@ import warnings
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from urllib.parse import urlparse
-from services.tcgdex_languages import is_supported_tcgdex_language, normalize_tcgdex_language
+from services.tcgdex_languages import (
+    is_supported_tcgdex_language,
+    normalize_tcgdex_language,
+    strip_lang_suffix,
+)
 from services.gemini_rate_limit import (
     GeminiKeyBlockedError,
     acquire_gemini_slot,
@@ -751,6 +755,26 @@ def _metadata_decision(card_info: dict, candidates: list[dict]) -> tuple[bool, s
     return False, None
 
 
+_REFERENCE_IMAGE_TYPES = {
+    "PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp", "GIF": "image/gif",
+}
+
+
+def _reference_image_mime(data: bytes | None) -> str | None:
+    """The real type of downloaded artwork, or None if it is not usable."""
+    if not data:
+        return None
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as image:
+            image_format = image.format
+            image.verify()
+    except Exception:
+        return None
+    return _REFERENCE_IMAGE_TYPES.get(image_format or "")
+
+
 async def _download_candidate_images(
     client: httpx.AsyncClient,
     candidates: list[dict],
@@ -1037,6 +1061,7 @@ def _local_catalogue_candidates(db, card_info, search_pairs) -> list:
         .filter(
             Card.tcg_card_id.isnot(None),
             Card.is_custom.isnot(True),
+            Card.is_digital.isnot(True),
             or_(*[
                 and_(Card.lang == language, Card.name.ilike(search_name))
                 for language, search_name in pairs
@@ -1123,6 +1148,7 @@ async def _search_one_catalogue(
     trace: ScanTrace | None,
     request_gate,
     catalogue_name: str = CATALOGUE_PRIMARY,
+    digital_set_ids: frozenset | set = frozenset(),
 ) -> tuple[list[dict], int, int]:
     """Search one catalogue host for the given name and language pairs.
 
@@ -1160,6 +1186,8 @@ async def _search_one_catalogue(
                 )
             if not isinstance(cards, list):
                 continue
+            # Before the shortlist is cut, or digital printings take its places.
+            cards = [card for card in cards if not _is_digital_brief(card, digital_set_ids)]
             selected_cards = select_search_candidates(
                 cards,
                 card_info.get("number_local"),
@@ -1195,6 +1223,25 @@ async def _search_one_catalogue(
             unreachable += 1
             continue
     return candidates, attempted, unreachable
+
+
+def _digital_set_ids(db: Session) -> set[str]:
+    """TCGdex ids of the synced sets that exist only in the TCG Pocket app."""
+    return {
+        str(tcg_set_id or strip_lang_suffix(set_id)[0]).casefold()
+        for tcg_set_id, set_id in db.query(Set.tcg_set_id, Set.id).filter(Set.is_digital.is_(True))
+    }
+
+
+def _is_digital_brief(card: dict, digital_set_ids: frozenset | set) -> bool:
+    """Whether a catalogue result cannot be the physical card in a photo.
+
+    The artwork path covers digital sets this installation has not synced.
+    """
+    return (
+        _brief_set_id(card).casefold() in digital_set_ids
+        or "/tcgp/" in str(card.get("image") or "").casefold()
+    )
 
 
 def _brief_set_id(card: dict) -> str:
@@ -1384,6 +1431,7 @@ def _local_code_number_candidates(db: Session, card_info: dict) -> tuple[list[di
         Card.set_id.in_(sorted(set_ids)),
         Card.tcg_card_id.isnot(None),
         Card.is_custom.isnot(True),
+        Card.is_digital.isnot(True),
     ).all()
     matching_rows = [
         row for row in rows
@@ -1411,6 +1459,7 @@ async def _search_code_number_catalogue(
     trace: ScanTrace | None,
     request_gate,
     catalogue_name: str,
+    digital_set_ids: frozenset | set = frozenset(),
 ) -> tuple[list[dict], int, int]:
     """Retrieve a code-number printing from TCGdex, resolving an uncached code."""
     set_code = str(card_info.get("set_code") or "").strip()
@@ -1477,6 +1526,8 @@ async def _search_code_number_catalogue(
                 # object that is not there discarded every remote result,
                 # including the one being asked for.
                 if _brief_set_id(card).casefold() != str(set_id).casefold():
+                    continue
+                if _is_digital_brief(card, digital_set_ids):
                     continue
                 local_id = str(card.get("localId") or "")
                 if pattern and not pattern.fullmatch(local_id):
@@ -1545,13 +1596,15 @@ async def _search_and_rank_candidates(
             if simple_name_en != card_name_en:
                 search_pairs.append(("en", card_name_en))
 
+    digital_set_ids = _digital_set_ids(db)
     candidates, set_ids = _local_code_number_candidates(db, card_info)
     attempted = 0
     unreachable = 0
     if not candidates and has_code_number:
         for catalogue_name, base_url in _catalogue_bases():
             found, base_attempted, base_unreachable = await _search_code_number_catalogue(
-                base_url, set_ids, card_info, trace, request_gate, catalogue_name
+                base_url, set_ids, card_info, trace, request_gate, catalogue_name,
+                digital_set_ids=digital_set_ids,
             )
             candidates.extend(found)
             attempted += base_attempted
@@ -1570,7 +1623,8 @@ async def _search_and_rank_candidates(
     if (not candidates or code_hit_name_conflicts) and search_pairs:
         for catalogue_name, base_url in _catalogue_bases():
             found, base_attempted, base_unreachable = await _search_one_catalogue(
-                base_url, search_pairs, card_info, trace, request_gate, catalogue_name
+                base_url, search_pairs, card_info, trace, request_gate, catalogue_name,
+                digital_set_ids=digital_set_ids,
             )
             candidates.extend(found)
             attempted += base_attempted
@@ -1789,6 +1843,7 @@ async def match_card_info(
                             "none match.\n"
                         )},
                     ]
+                    shown_positions: set[int] = set()
                     for index, candidate in enumerate(top_candidates, start=1):
                         parts.append({"text": (
                             f"\nCandidate {index}: {candidate.get('name', '?')} "
@@ -1797,27 +1852,34 @@ async def match_card_info(
                         candidate_bytes = candidate_images.get(
                             str(candidate.get("id") or "")
                         )
-                        if candidate_bytes:
-                            parts.append(image_part_from_bytes("image/webp", candidate_bytes))
+                        candidate_mime = _reference_image_mime(candidate_bytes)
+                        if candidate_mime:
+                            parts.append(image_part_from_bytes(candidate_mime, candidate_bytes))
+                            shown_positions.add(index)
                         else:
                             parts.append({"text": " (image unavailable)"})
 
-                    response_text, _visual_usage = await provider.generate_text(
-                        client,
-                        api_key,
-                        parts,
-                        max_attempts=2,
-                    )
+                    response_text = ""
+                    # With no artwork to compare there is nothing to ask, and
+                    # the request would still be charged for.
+                    if shown_positions:
+                        response_text, _visual_usage = await provider.generate_text(
+                            client,
+                            api_key,
+                            parts,
+                            max_attempts=2,
+                        )
                     pick_match = re.search(r"(\d+)", response_text)
                     selected_position = int(pick_match.group(1)) if pick_match else None
-                    if trace:
+                    if trace and shown_positions:
                         trace.record_visual_verification(
                             raw_response=response_text,
                             selected=selected_position,
                         )
                     if pick_match:
                         pick = selected_position
-                        if 1 <= pick <= len(top_candidates):
+                        # The model cannot recognise artwork it was not given.
+                        if pick in shown_positions:
                             winner = top_candidates[pick - 1]
                             candidates.remove(winner)
                             candidates.insert(0, winner)

@@ -568,7 +568,7 @@ class PhashMatchingTests(unittest.IsolatedAsyncioTestCase):
             new=AsyncMock(return_value=(candidates, 0)),
         ), patch(
             "api.recognize._download_candidate_images",
-            new=AsyncMock(return_value={}),
+            new=AsyncMock(return_value={"first": self._image(1), "second": photo}),
         ), patch(
             "api.recognize._phash_best_match",
             side_effect=RuntimeError("unexpected pHash failure"),
