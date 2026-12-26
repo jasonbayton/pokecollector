@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from database import get_db
 from models import ImageCache, User
 import subprocess
+import tempfile
 import os
 import datetime
 import io
@@ -24,6 +25,35 @@ BACKUP_GROUPS = {
     "system": ["sync_log"],
     "images": ["image_cache"],
 }
+
+
+# Full backups from releases that excluded the table itself carry its sequence without
+# the table that owns it. Setting the sequence free lets the backup replace it,
+# and it is attached again afterwards, counting on from the rows that are there.
+# With a backup that has both, or neither, these change nothing.
+_RELEASE_IMAGE_CACHE_SEQUENCE = """
+DO $$ BEGIN
+  IF to_regclass('public.image_cache') IS NOT NULL
+     AND to_regclass('public.image_cache_id_seq') IS NOT NULL THEN
+    ALTER TABLE public.image_cache ALTER COLUMN id DROP DEFAULT;
+    ALTER SEQUENCE public.image_cache_id_seq OWNED BY NONE;
+  END IF;
+END $$;
+"""
+_REATTACH_IMAGE_CACHE_SEQUENCE = """
+DO $$ BEGIN
+  IF to_regclass('public.image_cache') IS NOT NULL THEN
+    CREATE SEQUENCE IF NOT EXISTS public.image_cache_id_seq;
+    ALTER SEQUENCE public.image_cache_id_seq OWNED BY public.image_cache.id;
+    ALTER TABLE public.image_cache
+      ALTER COLUMN id SET DEFAULT nextval('public.image_cache_id_seq'::regclass);
+    PERFORM setval(
+      'public.image_cache_id_seq',
+      GREATEST((SELECT COALESCE(MAX(id), 0) FROM public.image_cache), 1)
+    );
+  END IF;
+END $$;
+"""
 
 
 def get_db_params():
@@ -82,7 +112,9 @@ def download_backup(
 
     if "full" in groups:
         if "images" not in groups:
-            cmd.extend(["--exclude-table", "image_cache"])
+            # Leave out the rows, not the table: excluding the table still dumps
+            # its sequence, which then cannot be dropped on restore.
+            cmd.extend(["--exclude-table-data", "image_cache"])
     else:
         tables = []
         for group in groups:
@@ -131,21 +163,23 @@ async def restore_backup(
     if not params:
         raise HTTPException(status_code=500, detail="Database URL not configured")
 
-    if not file.filename.endswith(".sql"):
+    if not (file.filename or "").lower().endswith(".sql"):
         raise HTTPException(status_code=400, detail="Only .sql files are accepted")
 
-    os.makedirs(BACKUP_DIR, exist_ok=True)
-    restore_path = os.path.join(BACKUP_DIR, f"restore_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.sql")
-
-    # Save uploaded file
     content = await file.read()
-    with open(restore_path, "wb") as f:
-        f.write(content)
+    if not content.strip():
+        raise HTTPException(status_code=400, detail="Backup file is empty")
 
     env = os.environ.copy()
     env["PGPASSWORD"] = params["password"]
 
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    # Not world readable: a backup holds password hashes and API keys.
+    handle, restore_path = tempfile.mkstemp(prefix="restore_", suffix=".sql", dir=BACKUP_DIR)
     try:
+        with os.fdopen(handle, "wb") as f:
+            f.write(content)
+
         result = subprocess.run(
             [
                 "psql",
@@ -153,15 +187,20 @@ async def restore_backup(
                 "-p", params["port"],
                 "-U", params["user"],
                 "-d", params["dbname"],
+                "--no-psqlrc",
+                # Without these psql carries on past an error and still reports
+                # success. Now a restore happens completely or not at all.
+                "-v", "ON_ERROR_STOP=1",
+                "--single-transaction",
+                "-c", _RELEASE_IMAGE_CACHE_SEQUENCE,
                 "-f", restore_path,
+                "-c", _REATTACH_IMAGE_CACHE_SEQUENCE,
             ],
             env=env,
             capture_output=True,
             text=True,
             timeout=120,
         )
-
-        os.unlink(restore_path)
 
         if result.returncode != 0:
             raise HTTPException(status_code=500, detail=f"Restore failed: {result.stderr}")
@@ -172,6 +211,11 @@ async def restore_backup(
         raise HTTPException(status_code=500, detail="Restore timed out")
     except FileNotFoundError:
         raise HTTPException(status_code=500, detail="psql not found")
+    finally:
+        try:
+            os.unlink(restore_path)
+        except OSError:
+            logger.warning("Could not remove temporary restore file %s", restore_path, exc_info=True)
 
 
 @router.post("/clear-image-cache")
