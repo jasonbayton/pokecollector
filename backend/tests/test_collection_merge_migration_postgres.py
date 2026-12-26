@@ -36,6 +36,20 @@ class CollectionMergeMigrationPostgresTests(unittest.TestCase):
             pool_pre_ping=True,
         )
         Base.metadata.create_all(self.engine)
+        # The rows below are written as SQL, which never sees the defaults the
+        # models apply in Python. Give required columns the same defaults here,
+        # so adding one to a model does not break an unrelated fixture.
+        with self.engine.begin() as conn:
+            for table in Base.metadata.sorted_tables:
+                for column in table.columns:
+                    default = column.default
+                    if column.nullable or default is None or not default.is_scalar:
+                        continue
+                    literal = str(default.arg).replace("'", "''")
+                    conn.execute(text(
+                        f'ALTER TABLE "{table.name}" ALTER COLUMN "{column.name}" '
+                        f"SET DEFAULT '{literal}'"
+                    ))
         self.Session = sessionmaker(bind=self.engine)
 
     def tearDown(self):
@@ -104,8 +118,8 @@ class CollectionMergeMigrationPostgresTests(unittest.TestCase):
             ), {"trade": trade_id, "user_id": user_id, "item_id": loser_id})
             conn.execute(text(
                 "INSERT INTO deleted_collection_items "
-                "(original_collection_item_id, user_id, card_id, quantity, variant) "
-                "VALUES (:item_id, :user_id, 'merge-001_en', 1, 'Normal')"
+                "(original_collection_item_id, user_id, card_id, quantity, variant, deleted_at) "
+                "VALUES (:item_id, :user_id, 'merge-001_en', 1, 'Normal', now())"
             ), {"item_id": loser_id, "user_id": user_id})
 
         with self.engine.connect() as conn:
