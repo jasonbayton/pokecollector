@@ -124,6 +124,13 @@ def _get_or_fetch(db: Session, key: str, url: str) -> tuple[bytes, str]:
     return resp.content, content_type
 
 
+def _content_type_allowed(content_type: str | None, allowed: set[str] | None) -> bool:
+    base = (content_type or "").split(";", 1)[0].strip().lower()
+    if allowed is None:
+        return base.startswith("image/")
+    return base in allowed
+
+
 def _get_or_fetch_custom_image(
     db: Session,
     key: str,
@@ -133,7 +140,12 @@ def _get_or_fetch_custom_image(
 ) -> tuple[bytes, str]:
     cached = db.query(ImageCache).filter(ImageCache.image_key == key).first()
     if cached:
-        return cached.data, cached.content_type
+        if _content_type_allowed(cached.content_type, allowed_content_types):
+            return cached.data, cached.content_type
+        # Stored before this key had an allowlist. Drop it and fetch again under
+        # the current rule; if that fails the caller shows the card back.
+        db.delete(cached)
+        db.commit()
 
     current_url = validate_public_https_image_url(url)
     for _ in range(_MAX_CUSTOM_IMAGE_REDIRECTS + 1):
@@ -150,11 +162,7 @@ def _get_or_fetch_custom_image(
 
                 resp.raise_for_status()
                 content_type = resp.headers.get("content-type", "image/webp").split(";", 1)[0].strip().lower()
-                if allowed_content_types is None:
-                    content_type_allowed = content_type.startswith("image/")
-                else:
-                    content_type_allowed = content_type in allowed_content_types
-                if not content_type_allowed:
+                if not _content_type_allowed(content_type, allowed_content_types):
                     raise HTTPException(status_code=502, detail="Custom image URL returned an unsupported image type")
 
                 content_length = resp.headers.get("content-length")
@@ -181,7 +189,7 @@ def _get_or_fetch_custom_image(
         except Exception:
             db.rollback()
             cached = db.query(ImageCache).filter(ImageCache.image_key == key).first()
-            if cached:
+            if cached and _content_type_allowed(cached.content_type, allowed_content_types):
                 return cached.data, cached.content_type
             raise
         return data, content_type
@@ -222,17 +230,25 @@ def get_card_image(
                 allowed_content_types=_ALLOWED_CUSTOM_IMAGE_TYPES,
             )
         elif card.custom_image_url and url == card.custom_image_url:
-            data, content_type = _get_or_fetch_custom_image(db, f"card:{card_id}:{size}:custom", url)
+            data, content_type = _get_or_fetch_custom_image(
+                db,
+                f"card:{card_id}:{size}:custom",
+                url,
+                # A catalogue card's fallback is supplied by hand too, so it
+                # accepts the same raster types as a custom card.
+                allowed_content_types=_ALLOWED_CUSTOM_IMAGE_TYPES,
+            )
         else:
             url_hash = hashlib.sha1(url.encode("utf-8")).hexdigest()
             data, content_type = _get_or_fetch(db, f"card:{card_id}:{size}:{url_hash}", url)
     except (HTTPException, ValueError):
         return _card_back_response()
-    return Response(
-        content=data,
-        media_type=content_type,
-        headers={"Cache-Control": "public, max-age=86400"},
-    )
+    headers = {"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"}
+    if card.is_custom or url == card.custom_image_url:
+        # Served from this origin, so opening the URL directly must not let the
+        # bytes run as a document. An <img> is unaffected.
+        headers["Content-Security-Policy"] = "sandbox"
+    return Response(content=data, media_type=content_type, headers=headers)
 
 
 @router.get("/set/{set_id}/{image_type}")
@@ -308,5 +324,6 @@ def get_product_image(
         headers={
             "Cache-Control": "private, no-cache",
             "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
         },
     )

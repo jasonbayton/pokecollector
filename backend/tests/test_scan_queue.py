@@ -47,7 +47,8 @@ class ScanQueueTests(unittest.TestCase):
             poolclass=StaticPool,
         )
         Base.metadata.create_all(self.engine)
-        self.Session = sessionmaker(bind=self.engine)
+        # The live session does not autoflush, so neither does this one.
+        self.Session = sessionmaker(bind=self.engine, autoflush=False)
         self.db = self.Session()
         self.users = [
             User(username="queue-a", hashed_password="x"),
@@ -61,6 +62,24 @@ class ScanQueueTests(unittest.TestCase):
         self.engine.dispose()
         self.env.stop()
         self.temp_dir.cleanup()
+
+    def test_completing_the_last_item_finishes_the_job(self):
+        job = self._job(self.users[0], positions=(0,))
+        claim = claim_next_scan_item(self.db)
+        self.assertTrue(complete_claim(
+            self.db, claim, {"recognized": {"name": "A"}, "matches": []},
+        ))
+        self.assertEqual(job.status, "done")
+        self.assertIsNotNone(job.finished_at)
+
+    def test_a_job_stays_open_until_every_item_completes(self):
+        job = self._job(self.users[0], positions=(0, 1))
+        claim = claim_next_scan_item(self.db)
+        self.assertTrue(complete_claim(
+            self.db, claim, {"recognized": {"name": "A"}, "matches": []},
+        ))
+        self.assertEqual(job.status, "pending")
+        self.assertIsNone(job.finished_at)
 
     def _job(self, user, *, positions=(0,), created_at=None, expires_at=None):
         now = created_at or datetime.datetime.utcnow()
@@ -725,7 +744,8 @@ class ScanQueueDrainTests(unittest.IsolatedAsyncioTestCase):
             poolclass=StaticPool,
         )
         Base.metadata.create_all(self.engine)
-        self.Session = sessionmaker(bind=self.engine)
+        # The live session does not autoflush, so neither does this one.
+        self.Session = sessionmaker(bind=self.engine, autoflush=False)
         db = self.Session()
         user = User(username="drain-user", hashed_password="x")
         db.add(user)
