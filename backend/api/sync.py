@@ -4,6 +4,11 @@ from sqlalchemy.orm import Session
 from database import get_db
 from models import SyncLog, User
 from services.sync_service import perform_sync, perform_price_sync
+from services.sync_intervals import (
+    DEFAULT_FULL_SYNC_INTERVAL_DAYS,
+    parse_full_sync_interval_days,
+    parse_price_sync_interval_minutes,
+)
 import datetime
 import logging
 
@@ -142,7 +147,12 @@ def reschedule_full_sync(
     from models import Setting
     from services.scheduler import reschedule_full_sync as _reschedule_full
 
-    interval_days = int(body.get("interval_days", 5))
+    try:
+        interval_days = parse_full_sync_interval_days(
+            body.get("interval_days", DEFAULT_FULL_SYNC_INTERVAL_DAYS)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     row = db.query(Setting).filter(Setting.key == "full_sync_interval_days").first()
     if row:
         row.value = str(interval_days)
@@ -163,10 +173,17 @@ def reschedule_price_sync(
     current_user: User = Depends(get_current_user),
 ):
     """Reschedule the price sync job. Body: {"interval_minutes": 30}"""
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
     from models import Setting
     from services.scheduler import reschedule_price_sync as _reschedule_price
 
-    interval_minutes = int(body.get("interval_minutes", 30))
+    # Required rather than defaulted: a missing value must not silently select
+    # the fastest cadence.
+    try:
+        interval_minutes = parse_price_sync_interval_minutes(body.get("interval_minutes"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     # Save setting
     row = db.query(Setting).filter(Setting.key == "price_sync_interval_minutes").first()
     if row:

@@ -4,13 +4,19 @@ from apscheduler.triggers.date import DateTrigger
 import logging
 import datetime
 
+from services.sync_intervals import (
+    DEFAULT_FULL_SYNC_INTERVAL_DAYS,
+    DEFAULT_PRICE_SYNC_INTERVAL_MINUTES,
+    parse_stored_sync_interval,
+)
+
 logger = logging.getLogger(__name__)
 # Give the persistent scan queue a short recovery window without changing other jobs.
 scheduler = BackgroundScheduler()
 _SCAN_QUEUE_MISFIRE_GRACE_SECONDS = 60
 
-_DEFAULT_FULL_SYNC_DAYS = 5
-_DEFAULT_PRICE_SYNC_MINUTES = 30
+_DEFAULT_FULL_SYNC_DAYS = DEFAULT_FULL_SYNC_INTERVAL_DAYS
+_DEFAULT_PRICE_SYNC_MINUTES = DEFAULT_PRICE_SYNC_INTERVAL_MINUTES
 
 
 def _get_full_sync_interval_days() -> int:
@@ -21,7 +27,9 @@ def _get_full_sync_interval_days() -> int:
         with SessionLocal() as db:
             row = db.query(Setting).filter(Setting.key == "full_sync_interval_days").first()
             if row:
-                return int(row.value)
+                return parse_stored_sync_interval(row.value, unit="days", minimum=1)
+    except ValueError:
+        logger.warning("Stored full sync interval is not usable, using the default")
     except Exception:
         pass
     return _DEFAULT_FULL_SYNC_DAYS
@@ -35,7 +43,9 @@ def _get_price_sync_interval_minutes() -> int:
         with SessionLocal() as db:
             row = db.query(Setting).filter(Setting.key == "price_sync_interval_minutes").first()
             if row:
-                return int(row.value)
+                return parse_stored_sync_interval(row.value, unit="minutes", minimum=30)
+    except ValueError:
+        logger.warning("Stored price sync interval is not usable, using the default")
     except Exception:
         pass
     return _DEFAULT_PRICE_SYNC_MINUTES

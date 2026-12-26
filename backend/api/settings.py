@@ -9,6 +9,10 @@ from api.auth import get_current_user
 from sqlalchemy.orm import Session
 from database import get_db
 from models import CollectionCardPhoto, Setting, UserSetting, User
+from services.sync_intervals import (
+    parse_full_sync_interval_days,
+    parse_price_sync_interval_minutes,
+)
 from services.debug_logging import configure_debug_logging, get_debug_log_path
 from services.digital_sets import DIGITAL_SETS_SETTING_KEY, refresh_digital_catalogue_flags
 from services.exchange_rates import (
@@ -170,6 +174,18 @@ def _normalize_tcgdex_sync_languages(value) -> str:
 def _coerce_setting_value(key: str, value) -> str:
     if key == "tcgdex_sync_languages":
         return _normalize_tcgdex_sync_languages(value)
+    if key in {"full_sync_interval_days", "price_sync_interval_minutes"}:
+        # The same policy as the reschedule endpoints, so neither route can
+        # store a cadence the other would refuse.
+        parse = (
+            parse_full_sync_interval_days
+            if key == "full_sync_interval_days"
+            else parse_price_sync_interval_minutes
+        )
+        try:
+            return str(parse(value))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     if key in {
         "debug_mode", "cross_language_price_fallback",
         "cross_language_image_fallback", DIGITAL_SETS_SETTING_KEY,
