@@ -45,7 +45,7 @@ from services.quantity_limits import MAX_CARD_QUANTITY
 router = APIRouter()
 
 # Pattern: one or more letters, whitespace, one or more digits (e.g. "MEP 022", "SSP 136", "sv08 032")
-_CODE_NUMBER_RE = re.compile(r'^([A-Za-z]+\d*)\s+(\d+)$')
+_CODE_NUMBER_RE = re.compile(r'^([A-Za-z0-9]+)\s+(\d+)$')
 
 
 def _card_to_dict(card: Card, current_user_id: int | None = None) -> dict:
@@ -191,9 +191,12 @@ def _search_by_code_number(
     page_size: int,
     lang: str = "all",
     background_tasks: BackgroundTasks | None = None,
-) -> dict:
+) -> dict | None:
     """Search for a card by set abbreviation/id + card number (localId).
     Returns cards for ALL languages unless lang is specified.
+
+    Returns None when no set has that code, so the caller can search by name
+    instead. A known set with no such card is a final, empty answer.
     """
     set_code_upper = set_code.upper()
 
@@ -216,7 +219,7 @@ def _search_by_code_number(
         try:
             active_languages = get_configured_sync_languages(db)
             if lang != "all" and lang not in set(active_languages):
-                return {"data": [], "total_count": 0, "page": page, "page_size": page_size}
+                return None
             api_languages = [lang] if lang != "all" else active_languages
             api_sets = pokemon_api.get_all_sets(languages=api_languages, include_digital=digital_sets_enabled(db))
             for api_set in api_sets:
@@ -243,7 +246,7 @@ def _search_by_code_number(
             pass
 
     if not set_objs:
-        return {"data": [], "total_count": 0, "page": page, "page_size": page_size}
+        return None
 
     # Collect unique TCGdex set IDs
     tcg_set_ids = list({s.tcg_set_id or s.id for s in set_objs})
@@ -626,13 +629,13 @@ def search_cards(
     search_lang = requested_lang if is_supported_tcgdex_language(requested_lang) else "all"
 
     try:
-        # ── Code + number pattern: "MEP 022", "SSP 136", "sv08 032" ──────────
+        # ── Code + number pattern: "MEP 022", "SSP 136", "sv08 032", "30C 001" ─
         if name:
             m = _CODE_NUMBER_RE.match(name.strip())
             if m:
                 set_code = m.group(1)
                 card_number = m.group(2)
-                return _search_by_code_number(
+                code_result = _search_by_code_number(
                     db,
                     current_user,
                     set_code,
@@ -642,6 +645,8 @@ def search_cards(
                     lang=search_lang,
                     background_tasks=background_tasks,
                 )
+                if code_result is not None:
+                    return code_result
 
         # ── Pure DB search ────────────────────────────────────────────────────
         query = db.query(Card).filter(Card.is_custom == False, visible_card_filter(db, current_user.id, search_lang))
