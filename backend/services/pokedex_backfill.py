@@ -21,7 +21,9 @@ logger = logging.getLogger(__name__)
 COMPLETED_SETTING_KEY = "pokedex_metadata_backfill_completed"
 REVISION_SETTING_KEY = "pokedex_metadata_backfill_revision"
 STATUS_SETTING_KEY = "pokedex_metadata_backfill_status"
-CURRENT_BACKFILL_REVISION = "name-fallback-v1"
+# Changing this makes every installation run the backfill once more. This
+# revision restores details that set-list refreshes used to blank.
+CURRENT_BACKFILL_REVISION = "set-list-repair-v1"
 DEFAULT_BATCH_LIMIT = 5000
 DEFAULT_BATCH_DELAY_SECONDS = 0.5
 
