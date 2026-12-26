@@ -78,7 +78,9 @@ def send_message(text: str, db=None, user_id=None) -> bool:
             response.raise_for_status()
             return True
     except Exception as e:
-        logger.error(f"Failed to send Telegram message: {e}")
+        # The exception text includes the request URL, and the URL carries the
+        # bot token, so only the class is logged.
+        logger.error("Failed to send Telegram message: %s", type(e).__name__)
         return False
 
 
