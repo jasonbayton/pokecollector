@@ -149,10 +149,22 @@ async def prevent_failed_public_response_caching(request: Request, call_next):
     return response
 
 
+def cors_origin_options(environ=None) -> dict:
+    """Allowed origins from ``CORS_ORIGINS``, with credentials only for a list.
+
+    Unset, blank or ``*`` allows every origin. Browsers refuse credentials
+    alongside a wildcard, so that mode must not offer them.
+    """
+    configured = (os.environ if environ is None else environ).get("CORS_ORIGINS") or ""
+    origins = [origin.strip() for origin in configured.split(",") if origin.strip()]
+    if not origins or "*" in origins:
+        return {"allow_origins": ["*"], "allow_credentials": False}
+    return {"allow_origins": origins, "allow_credentials": True}
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.environ.get("CORS_ORIGINS", "").split(",") if os.environ.get("CORS_ORIGINS") else ["*"],
-    allow_credentials=True,
+    **cors_origin_options(),
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
