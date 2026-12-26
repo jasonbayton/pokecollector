@@ -17,6 +17,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Before any request can be logged: Telegram puts its bot token in the URL.
+from services.log_redaction import install_telegram_log_redaction  # noqa: E402
+
+install_telegram_log_redaction()
+
 # Rate limiter: uses client IP, default 60 requests/minute
 limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
 

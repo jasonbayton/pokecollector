@@ -19,6 +19,7 @@ from services.card_fallbacks import apply_cross_language_fallbacks
 from services.card_upsert import upsert_card
 from services.card_values import effective_market_price, normalize_price_field
 from services.card_visibility import visible_any_card_filter, visible_set_filter
+from services.csv_safety import csv_safe_cell, csv_unguard_cell
 from services.collection_csv import normalize_collection_variant
 from services.binder_csv import BINDER_CSV_DUPLICATE_QUANTITY_ERROR, combine_binder_required_quantity
 from services import binder_slots
@@ -2096,12 +2097,14 @@ def export_binder_csv(
                 continue
         set_ref = card.set_ref
         writer.writerow({
-            "set_code": (set_ref.abbreviation if set_ref and set_ref.abbreviation else card.set_id),
-            "number": card.number,
+            "set_code": csv_safe_cell(
+                set_ref.abbreviation if set_ref and set_ref.abbreviation else card.set_id
+            ),
+            "number": csv_safe_cell(card.number),
             "required_quantity": _safe_required_quantity(entry.required_quantity),
-            "lang": card.lang or "en",
-            "variant": entry.collection_item.variant if entry.collection_item else "",
-            "condition": entry.collection_item.condition if entry.collection_item else "",
+            "lang": csv_safe_cell(card.lang or "en"),
+            "variant": csv_safe_cell(entry.collection_item.variant) if entry.collection_item else "",
+            "condition": csv_safe_cell(entry.collection_item.condition) if entry.collection_item else "",
             "collection_item_id": entry.collection_item_id or "",
         })
 
@@ -2180,9 +2183,9 @@ async def import_binder_csv(
             raise HTTPException(status_code=413, detail=f"CSV import is limited to {BINDER_CSV_MAX_ROWS} rows")
 
         try:
-            set_code = (row.get("set_code") or "").strip()
-            number = (row.get("number") or "").strip()
-            lang = normalize_tcgdex_language(row.get("lang") or "en")
+            set_code = (csv_unguard_cell(row.get("set_code")) or "").strip()
+            number = (csv_unguard_cell(row.get("number")) or "").strip()
+            lang = normalize_tcgdex_language(csv_unguard_cell(row.get("lang")) or "en")
             if not is_supported_tcgdex_language(lang):
                 failed += 1
                 errors.append(f"row {row_number}: lang must be one of: {', '.join(SUPPORTED_TCGDEX_LANGUAGES)}")
@@ -2209,8 +2212,8 @@ async def import_binder_csv(
                     CollectionItem.card_id == card.id,
                     CollectionItem.user_id == current_user.id,
                 )
-                requested_variant = (row.get("variant") or "").strip()
-                requested_condition = (row.get("condition") or "").strip()
+                requested_variant = (csv_unguard_cell(row.get("variant")) or "").strip()
+                requested_condition = (csv_unguard_cell(row.get("condition")) or "").strip()
                 requested_item_id = (row.get("collection_item_id") or "").strip()
                 if requested_item_id:
                     try:

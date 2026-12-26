@@ -99,6 +99,15 @@ Each run:
    and alerts. If health does not come back even then, it alerts that the
    service is down and needs a person.
 
+**It does not install Python packages.** When `backend/requirements.txt`
+changes, install the change into `/opt/pokecollector/.venv` by hand just before
+pushing the tag. The rollback in step 7 does not undo that, so note the previous
+version first:
+
+```bash
+ssh jason@192.168.1.200 "lxc exec pokecollector -- su pokecollector -s /bin/sh -c '/opt/pokecollector/.venv/bin/pip install --only-binary :all: pillow==13.0.0'"
+```
+
 A failed release leaves the bad tag as the newest, so the timer will retry it
 until it is fixed or superseded. That is deliberate: the alternative is a
 silent stall.
